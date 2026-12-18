@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 
 [project]
-name = "jolymer"
+name = "jolysec"
 version = "0.0.2"
 
 authors = [
@@ -28,18 +28,14 @@ dependencies = [
     "matplotlib",
     "PyQt6",
     "MDAnalysis",
-    "pyFAI",
     "sasview",
-    "mdtraj",
     "pyqtgraph",
     "sasmodels",
 ]
-[project.optional-dependencies]
-detector = ["pyFAI", "fabio"]
 
 [project.scripts]
-jolymer-regals = "jolymer.gui.regals.app:main"
-jolymer-secplot = "jolymer.gui.sec_plot.app:main"
+jolysec-regals = "jolysec.gui.regals.app:main"
+jolysec-secplot = "jolysec.gui.sec_plot.app:main"
 
 
 [tool.setuptools.packages.find]
@@ -47,6 +43,9 @@ where = ["src"]
 
 
 [tool.setuptools.package-data]
-jolymer = [
-    "data/**/*"
+jolysec = [
+    "data/*",
+    "data/**/*",
+    "scripts/*",
+    "scripts/**/*"
 ]
