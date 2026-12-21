@@ -16,50 +16,15 @@ from typing import ClassVar
 import shutil
 import os
 import tempfile
-from pathlib import Path
 from importlib.resources import files
+from pathlib import Path
 
 import sasmodels
 from sasmodels import data as sasmodels_data
-# import importlib
-
-# def _require(module: str, extra: str = "detector"):
-#     try:
-#         return importlib.import_module(module)
-#     except ImportError as e:
-#         raise ImportError(
-#             f"'{module}' is needed for this feature: pip install jolysec[{extra}]"
-#         ) from e
-
-# # in the detector subclass
-# def get_sasImage(self, filename=None, frame=None):
-#     fabio = _require("fabio")
-#     path = Path(filename) if filename else self.get_filename_sasImage()
-#     if not path.is_file():
-#         raise FileNotFoundError(f"Detector image not found: {path}")
-#     try:
-#         return fabio.open(path, frame=frame).data
-#     except Exception as e:
-#         raise OSError(f"Could not read frame {frame} of {path}") from e
-import pyFAI
-import fabio
 
 from ..Measurement import Measurement
-from .. import os_utility as osu
 
 from dataclasses import dataclass
-
-def _colorbar(mappable):
-    from mpl_toolkits.axes_grid1 import make_axes_locatable
-    import matplotlib.pyplot as plt
-    last_axes = plt.gca()
-    ax = mappable.axes
-    fig = ax.figure
-    divider = make_axes_locatable(ax)
-    cax = divider.append_axes("right", size="5%", pad=0.05)
-    cbar = fig.colorbar(mappable, cax=cax)
-    plt.sca(last_axes)
-    return cbar
 
 @dataclass(eq=False)
 class SAXS_Measurement(Measurement):
@@ -72,16 +37,12 @@ class SAXS_Measurement(Measurement):
     name: str='unnamed'
     short_name: str='unnamed'
     angular_unit: str='A' # or 'nm'
-    gromacs_path: str='not defined'
     qmax: float=np.inf
     qmin: float=0
     color: str=None
     marker: str=None
     linestyle: str=''
     shift: float=1
-
-    imagepath: str=''
-    waxs_imagepath: str=''
 
     data_df: pd.DataFrame=None
     seqi: int=0
@@ -101,9 +62,9 @@ class SAXS_Measurement(Measurement):
 
     def _q_factor(self, src: str, dst: str) -> float:
         """Multiply q given in `src` by this to get q in `dst`."""
-        return self._Q_TO_NM[src] / self. _Q_TO_NM[dst]
+        return self._Q_TO_NM[src] / self._Q_TO_NM[dst]
 
-    def get_data(self, engine="pandas", reload=False, *, angular_unit=None,
+    def get_data(self, engine="pandas", reload=False, angular_unit=None,
                  qmin=0.0, qmax=np.inf, scale=1.0, path=None, **load_kwargs):
         if engine not in {"pandas", "sasview"}:
             raise ValueError(f"engine {engine!r} not implemented!")
@@ -131,96 +92,6 @@ class SAXS_Measurement(Measurement):
             df = self.get_data(engine='pandas', **kwargs)
         df.to_csv(filepath, sep='\t', float_format='{:.7e}'.format, index=False)
 
-    def get_filename_sasImage(self):
-        with open(self.get_filename(), 'r') as f:
-            lines = f.readlines()
-        matched_lines = [line for line in lines if re.search('Sample filename', line)]
-        filename = matched_lines[0].split()[0]
-        return join(self.rawpath, filename)
-        return self.imagepath
-
-    def get_sasImage(self, filename=None, data=True, frame=None):
-        if filename is None:
-            if data:
-                print('test', self.get_filename_sasImage())
-                return fabio.open(self.get_filename_sasImage(), frame=frame).data
-            else:
-                return fabio.open(self.get_filename_sasImage(frame=frame))
-        else:
-            if data:
-                return fabio.open(filename, frame=frame).data
-            else:
-                return fabio.open(filename, frame=frame)
-
-    def pyfai_integrate1d(self, mask=None):
-        masked_image = self.get_masked()
-        nbins=200.
-        sdd = self.sasImage.detector_distance[0]
-        centerx, centery = masked_image.center
-        pixelsizex, pixelsizey = masked_image.pixel_size
-        ai = pyFAI.azimuthalIntegrator.AzimuthalIntegrator(dist=sdd,
-                                                           poni1=centerx*pixelsizex,
-                                                           poni2=centery*pixelsizey,
-                                                           detector='pilatus300k')
-        # ai.setFit2D(sdd, centerx, centery)
-        ai.wavelength = masked_image.wavelength[0] * 10**-10
-        q, I, err_I = ai.integrate1d(data=masked_image.data, npt=nbins,
-                                     unit="q_nm^-1", mask=masked_image.mask,
-                                     error_model='poisson', correctSolidAngle=True)
-        dict={'q':q, 'I':I/self.exposure_time, 'err_I':err_I/self.exposure_time}
-        df = pd.DataFrame(dict)
-        return df
-
-    def show_sasImage(
-        self,
-        filename=None,
-        ax=None,
-        vmin=1,
-        vmax=1000,
-        frame=None,
-        mask=None,
-        mask_above=10000,
-        reject_outliers=False,
-        outlier_sigma=8,
-        **kwargs,
-    ):
-        if ax is None:
-            fig, ax = plt.subplots()
-        data = self.get_sasImage(filename=filename, frame=frame)
-        combined_mask = np.zeros(data.shape, dtype=bool)
-        if mask is not None:
-            combined_mask |= np.asarray(mask, dtype=bool)
-        if mask_above is not None:
-            combined_mask |= data > mask_above
-        if reject_outliers:
-            med = np.median(data[~combined_mask])
-            mad = np.median(np.abs(data[~combined_mask] - med))
-            if mad > 0:
-                combined_mask |= np.abs(data - med) > (outlier_sigma * mad)
-        img = np.ma.array(data, mask=combined_mask)
-        cmap = cm.plasma.copy()
-        cmap.set_bad("red")
-        im = ax.matshow(
-            img,
-            cmap=cmap,
-            origin="lower",
-            norm=LogNorm(vmin=vmin, vmax=vmax),
-            **kwargs,
-        )
-        ax.grid(False)
-        return _colorbar(im)
-
-    def smooth_data(self, file_path=None, out_path=None):
-        if file_path is None:
-            file_path = self.get_filename()
-        if out_path is None:
-            out_path = self.get_workdir()
-        SCRIPTS = files("jolysec.scripts")
-        script_path = str(SCRIPTS / 'smooth-saxs-curve.sh')
-        result = subprocess.run(['bash', script_path, '-f', file_path],
-                                cwd=out_path)
-        return result
-
     def plot_data(self, label=None, scale=1, buf=False,
                   linear_shift=0, path=None, **kwargs):
         df = self.get_data(path=path).copy()
@@ -228,6 +99,7 @@ class SAXS_Measurement(Measurement):
             df = self.get_averaged(buf=True).copy()
         if 'ax' in kwargs:
             ax = kwargs['ax']
+            fig = ax.get_figure()
             kwargs.pop('ax')
         else:
             fig, ax = plt.subplots()
@@ -338,7 +210,6 @@ class SAXS_Measurement(Measurement):
             fit = df_fit.fit
         else:
             fit = df_fit.I
-            # print('df_fit.I used because no df_fit.fit was found')
         data = df.I
         err_data = df.err_I
         chi2 = np.sum(((data - fit) / err_data)**2 /
@@ -365,55 +236,43 @@ class SAXS_Measurement(Measurement):
             os.remove(tmp_path)
         return data
 
-    @staticmethod
-    def load_autorg(self, path, dt=2.1):
-        import re
-        rows = []
-        pattern = re.compile(r"(\d+)\.dat")
-        with open(path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("Rg"):
-                    continue
-                parts = line.split()
-                rg = float(parts[0])
-                stdev = parts[1]
-                i0 = float(parts[2])
-                guinier = " ".join(parts[3:8])
-                quality = parts[8] if len(parts) > 8 else None
-                file = parts[-1]
-                m = pattern.search(file)
-                x = int(m.group(1)) if m else None
-                rows.append({
-                    "x": x,
-                    "time": x * dt if x is not None else None,
-                    "Rg": rg,
-                    "stdev": stdev,
-                    "I0": i0,
-                    "file": file
-                })
-        df = pd.DataFrame(rows)
-        df = df.sort_values("x").reset_index(drop=True)
-        return df
-
-
     def scale_and_offset_fit(self, df_ref, df_scale, scale=None, offset=None,
-                             bounds=((-np.inf, -np.inf), (np.inf, np.inf))):
-        """Fit I_ref ≈ scale * I_scale + offset on the overlapping q range."""
+                             bounds=((-np.inf, -np.inf), (np.inf, np.inf)),
+                             qmin=0, qmax=np.inf):
+        """Fit I_ref ≈ scale * I_scale + offset on the overlapping q range.
+        If return_full=True, return the entire rescaled df_scale, with
+        residuals only populated in the fitting overlap.
+        """
         from scipy.optimize import lsq_linear
-        s = df_scale.sort_values("q")
-        ref = df_ref[(df_ref.q >= s.q.min()) & (df_ref.q <= s.q.max())].sort_values("q")
+        # Restrict fitting data to requested q range
+        s = df_scale[
+            (df_scale.q >= qmin) & (df_scale.q <= qmax)
+        ].sort_values("q")
+        if s.empty:
+            raise ValueError("No df_scale points within qmin/qmax.")
+        ref = df_ref[
+            (df_ref.q >= s.q.min()) &
+            (df_ref.q <= s.q.max())
+        ].sort_values("q")
+        if ref.empty:
+            raise ValueError("No overlapping q range.")
         q = ref.q.to_numpy()
         I_s = np.interp(q, s.q, s.I)
         sigma = ref.err_I.to_numpy()
         y = ref.I.to_numpy().copy()
         cols, free, lb, ub = [], [], [], []
         if scale is None:
-            cols.append(I_s); free.append("scale"); lb.append(bounds[0][0]); ub.append(bounds[1][0])
+            cols.append(I_s)
+            free.append("scale")
+            lb.append(bounds[0][0])
+            ub.append(bounds[1][0])
         else:
             y -= scale * I_s
         if offset is None:
-            cols.append(np.ones_like(q)); free.append("offset"); lb.append(bounds[0][1]); ub.append(bounds[1][1])
+            cols.append(np.ones_like(q))
+            free.append("offset")
+            lb.append(bounds[0][1])
+            ub.append(bounds[1][1])
         else:
             y -= offset
         best = {"scale": scale, "offset": offset}
@@ -421,20 +280,32 @@ class SAXS_Measurement(Measurement):
         if free:
             A = np.column_stack(cols) / sigma[:, None]
             sol = lsq_linear(A, y / sigma, bounds=(lb, ub))
-            cov = np.linalg.inv(A.T @ A)
+            cov = np.linalg.pinv(A.T @ A)
             for name, val, e in zip(free, sol.x, np.sqrt(np.diag(cov))):
                 best[name], err[name] = val, e
+        # Calculate fit and residuals over overlap
         model = best["scale"] * I_s + best["offset"]
         res = (ref.I.to_numpy() - model) / sigma
         dof = len(q) - len(free)
-        out = pd.DataFrame({"q": q, "I": model, "res": res})
-        if "err_I" in s:
-            out["err_I"] = abs(best["scale"]) * np.interp(q, s.q, s.err_I)
-        return {"df": out, "df_ref": ref, "scale": best["scale"], "offset": best["offset"],
-                "err_scale": err["scale"], "err_offset": err["offset"],
-                "chi2": float(np.sum(res**2) / dof) if dof > 0 else np.nan}
+        sigma_s = np.interp(q, s.q, s.err_I)
+        err_model = abs(best["scale"]) * sigma_s
+        out = pd.DataFrame({'q': q, "I": model, "err_I": err_model, "res": res})
+        df_scaled = df_scale.copy()
+        df_scaled.I = best["offset"] + df_scaled.I * best["scale"]
+        df_scaled.err_I = df_scaled.err_I * best["scale"]
+        return {
+            "df": out,
+            "df_ref": ref,
+            "df_scaled": df_scaled,
+            "scale": best["scale"],
+            "offset": best["offset"],
+            "err_scale": err["scale"],
+            "err_offset": err["offset"],
+            "chi2": float(np.sum(res**2) / dof) if dof > 0 else np.nan
+        }
 
     def get_rg(self, df=None, qmin=0, qmax=10,
+               diagnostics=False,
                plot=False, Rg0=1, I00=None, ax=None,
                bounds=((0, 0), (np.inf, np.inf)),
                plot_kwargs=None,
@@ -458,7 +329,19 @@ class SAXS_Measurement(Measurement):
         err_I = datadf.err_I.to_numpy()
         n = len(q)
         if n < min_points:
-            raise ValueError(f"Not enough points for Guinier fit: {n}")
+            print(f"Not enough points for Guinier fit: {n}")
+            outdict = {
+                'Rg': np.nan,
+                'err_Rg': np.nan,
+                'I0': np.nan,
+                'err_I0': np.nan,
+                'chi2': np.nan,
+                'qmin_fit': q,
+                'qmax_fit': q,
+                'qRg': np.nan,
+                'n_points': n
+            }
+            return outdict
         # Linearized Guinier equation:
         # ln(I) = intercept + slope * q^2
         x = q**2
@@ -541,11 +424,110 @@ class SAXS_Measurement(Measurement):
                  candidate[1] < best[1])):
                 best = candidate
         if best is None:
-            raise ValueError(
-                "No acceptable Guinier range found. "
-                "Try relaxing max_chi2 or max_qrg, "
-                "or check the input data."
-            )
+            if diagnostics:
+                print("\n========== GUINIER DIAGNOSTICS ==========")
+                print(f"Number of valid data points: {n}")
+                print(f"min_points: {min_points}")
+                print(f"max_qrg: {max_qrg}")
+                print(f"max_chi2: {max_chi2}")
+                # Test every interval and retain its best result
+                candidates = []
+                for i0 in range(min(n, 50) - min_points + 1):
+                    for j0 in range(i0 + min_points, min(n, 50) + 1):
+                        xx = x[i0:j0]
+                        yy = y[i0:j0]
+                        ww = w[i0:j0]
+                        W0 = ww.sum()
+                        xm = np.sum(ww * xx) / W0
+                        ym = np.sum(ww * yy) / W0
+                        Sxx = np.sum(ww * (xx - xm)**2)
+                        Sxy = np.sum(ww * (xx - xm) * (yy - ym))
+                        if Sxx <= 0:
+                            continue
+                        slope0 = Sxy / Sxx
+                        intercept0 = ym - slope0 * xm
+                        if slope0 >= 0:
+                            continue
+                        rg0 = np.sqrt(-3 * slope0)
+                        i00 = np.exp(intercept0)
+                        residual = yy - (intercept0 + slope0 * xx)
+                        chi0 = np.sum(ww * residual**2) / (j0 - i0 - 2)
+                        qrg0 = q[j0 - 1] * rg0
+                        candidates.append({
+                            "i": i0,
+                            "j": j0,
+                            "n": j0-i0,
+                            "Rg": rg0,
+                            "I0": i00,
+                            "chi2": chi0,
+                            "qRg": qrg0,
+                            "bounds": (
+                                bounds[0][0] <= rg0 <= bounds[1][0]
+                                and bounds[0][1] <= i00 <= bounds[1][1]
+                            ),
+                            "qrg_ok": qrg0 <= max_qrg,
+                            "chi2_ok": (
+                                max_chi2 is None or chi0 <= max_chi2
+                            )
+                        })
+                if candidates:
+                    # Best candidates by chi2, regardless of acceptance
+                    candidates.sort(key=lambda c: c["chi2"])
+                    print("\nBest 10 candidate intervals:")
+                    for c in candidates[:10]:
+                        print(
+                            f"q={q[c['i']]:.5g}-{q[c['j']-1]:.5g} "
+                            f"n={c['n']:3d} "
+                            f"Rg={c['Rg']:8.3f} "
+                            f"qRg={c['qRg']:.3f} "
+                            f"chi2={c['chi2']:.3f} "
+                            f"bounds={c['bounds']} "
+                            f"qRg_ok={c['qrg_ok']} "
+                            f"chi2_ok={c['chi2_ok']}"
+                        )
+                    # Plot data and best candidate
+                    import matplotlib.pyplot as plt
+                    fig, axes = plt.subplots(2, 1, figsize=(9, 8))
+                    ax1, ax2 = axes
+                    ax1.errorbar(q, I, yerr=err_I, fmt='.', alpha=0.6)
+                    ax1.set_yscale('log')
+                    ax1.set_xlabel('q')
+                    ax1.set_ylabel('I(q)')
+                    ax2.errorbar(
+                        x, y, yerr=sigma, fmt='.', alpha=0.5,
+                        label='Data'
+                    )
+                    for c in candidates[:5]:
+                        sl = slice(c["i"], c["j"])
+                        xx = x[sl]
+                        yy = (
+                            np.log(c["I0"])
+                            - c["Rg"]**2 * xx / 3
+                        )
+                        ax2.plot(
+                            xx, yy,
+                            label=f"Rg={c['Rg']:.2f}, chi2={c['chi2']:.2f}"
+                        )
+                    ax2.set_xlabel('q²')
+                    ax2.set_ylabel('ln(I)')
+                    ax2.legend()
+                    plt.tight_layout()
+                    plt.show()
+                else:
+                    print("No negative-slope candidate intervals found.")
+                print("=========================================\n")
+            print("No acceptable Guinier range found.")
+            return {
+                'Rg': np.nan,
+                'err_Rg': np.nan,
+                'I0': np.nan,
+                'err_I0': np.nan,
+                'chi2': np.nan,
+                'qmin_fit': q,
+                'qmax_fit': q,
+                'qRg': np.nan,
+                'n_points': n
+            }
         # Extract best fit
         npoints, redchi2, i, j, slope, intercept = best
         fitdf = datadf.iloc[i:j]
@@ -557,13 +539,15 @@ class SAXS_Measurement(Measurement):
         W = sw[j] - sw[i]
         X = sx[j] - sx[i]
         XX = sxx[j] - sxx[i]
-        cov = np.linalg.inv(
+        cov = np.linalg.pinv(
             np.array([[W, X], [X, XX]])
         )
         err_slope = np.sqrt(cov[1, 1])
         err_intercept = np.sqrt(cov[0, 0])
         err_Rg = 3 / (2 * Rg) * err_slope
         err_I0 = I0 * err_intercept
+        if redchi2 > 2:
+            print("Warning: get_rg: chi2 = ", redchi2)
         outdict = {
             'Rg': Rg,
             'err_Rg': err_Rg,

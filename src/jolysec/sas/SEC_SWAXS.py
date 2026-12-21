@@ -144,6 +144,21 @@ class SEC_SWAXS:
     #         m.time = time_h5s[m.seqi]
     #     return datetime_df
 
+    def align_from_datetime(self, datetime_df):
+        """
+        input: datetime_df with index column matching m.seqi
+        will change m.time to match time difference between uv_time0 and actual time.
+        returns datetime_df
+        """
+        import pandas as pd
+        uv_datetime = self.CM.uv.get_datetime()
+        uv_time0 = pd.Timestamp(uv_datetime[0]).to_pydatetime()
+        datetime_df = mDI.get_data_collection_dates(time0=uv_time0)
+        time_h5s = datetime_df['time'].values
+        for m in self.CM.saxs_list:
+            m.time = time_h5s[m.seqi]
+        return datetime_df
+
     # def align_from_Para(self):
     #     # uv_time = self.CM.uv.get_time()
     #     mDI = self.get_detector_image()
