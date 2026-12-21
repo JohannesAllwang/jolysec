@@ -168,6 +168,12 @@ class SEC_SWAXS:
     #         m.time = times_Para[m.seqi]
     #     return times_Para
 
+    def align_from_time(self, time_df):
+        for m, times_df in zip(self.CM.saxs_list,
+                                times_Para):
+            m.time = times_Para[m.seqi]
+        return times_Para
+
     def refine_alignment(self, shift_bounds=(-100, 100)):
         if self.CM._alignment["scale"] != 1.0 or self.CM._alignment["shift"] != 0.0:
             self.CM.reload_saxs()
