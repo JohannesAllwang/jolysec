@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from .SAXS_Measurement import SAXS_Measurement
 from .. import os_utility as osu
 
-
 def binArray(data, axis, binstep, binsize, func=np.nanmean):
     data = np.array(data)
     dims = np.array(data.shape)
@@ -20,7 +19,6 @@ def binArray(data, axis, binstep, binsize, func=np.nanmean):
             for i in np.arange(dims[axis]//binstep)]
     data = np.array(data).transpose(argdims)
     return data
-
 
 @dataclass
 class Ms:

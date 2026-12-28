@@ -50,13 +50,14 @@ class SAXS_Measurement(Measurement):
     datetime: dt.datetime | None = None
 
     def __post_init__(self):
-        if self.angular_unit=='A':
-            self.str_angular_unit ='$\\mathrm{\\AA^{-1}}$'
-        if self.angular_unit=='nm':
-            self.str_angular_unit ='$\\mathrm{nm^{-1}}$'
+        labels = {"A": r"$\mathrm{\AA^{-1}}$", "nm": r"$\mathrm{nm^{-1}}$"}
+        if self.angular_unit not in labels:
+            raise ValueError(f"angular_unit must be 'A' or 'nm', got {self.angular_unit!r}")
+        self.str_angular_unit = labels[self.angular_unit]
 
     def get_filename(self):
-        return join(self.path, self.filename)
+        return os.path.expanduser(os.path.join(self.path,
+                                               self.filename))
 
     _Q_TO_NM = {"nm": 1.0, "A": 10.0}
 
@@ -199,12 +200,6 @@ class SAXS_Measurement(Measurement):
         return dirname
 
     @staticmethod
-    def get_crysol(path):
-        df = pd.read_csv(path, skiprows=2, sep=r'\s+',
-                         names=['q', 'I', 'err_I', 'fit'])
-        return df
-
-    @staticmethod
     def get_chi2(df, df_fit):
         if 'fit' in df_fit.keys():
             fit = df_fit.fit
@@ -240,7 +235,6 @@ class SAXS_Measurement(Measurement):
                              bounds=((-np.inf, -np.inf), (np.inf, np.inf)),
                              qmin=0, qmax=np.inf):
         """Fit I_ref ≈ scale * I_scale + offset on the overlapping q range.
-        If return_full=True, return the entire rescaled df_scale, with
         residuals only populated in the fitting overlap.
         """
         from scipy.optimize import lsq_linear
@@ -569,4 +563,97 @@ class SAXS_Measurement(Measurement):
             Iplot = I0 * np.exp(-(Rg * qplot)**2 / 3)
             ax.plot(qplot, Iplot, '-.', label='Guinier fit')
         return outdict
+
+    ## Plotly plot functions:
+
+    _UNIT = {"A": "Å⁻¹", "nm": "nm⁻¹"}
+    _MARKER = {"o": "circle", ".": "circle", "s": "square", "^": "triangle-up",
+               "v": "triangle-down", "D": "diamond", "x": "x-thin-open",
+               "+": "cross-thin-open", "*": "star"}
+    _DASH = {"-": "solid", "--": "dash", "-.": "dashdot", ":": "dot"}
+
+    def _plotly_frame(self, buf, path, unit):
+        """Data converted to `unit`."""
+        if unit not in self._UNIT:
+            raise ValueError(f"unit must be 'A' or 'nm', got {unit!r}")
+        df = self.get_averaged(buf=True) if buf else self.get_data(path=path)
+        df = df.copy()
+        df["q"] *= self._q_factor(self.angular_unit, unit)
+        return df
+
+    def _plotly_trace(self, x, y, err, label, color, marker, linestyle,
+                      elinewidth):
+        import plotly.graph_objects as go
+        from matplotlib.colors import to_hex
+        color = color or self.color
+        if color is not None:
+            color = to_hex(color)      # accepts 'C0', 'tab:blue', 'k', RGB tuples
+        marker = marker or self.marker
+        linestyle = self.linestyle if linestyle is None else linestyle
+        dashed = linestyle in self._DASH
+        return go.Scatter(
+            x=x, y=y, name=label or self.short_name,
+            mode="lines+markers" if dashed else "markers",
+            marker=dict(color=color, size=5,
+                        symbol=self._MARKER.get(marker, "circle")),
+            line=dict(color=color, dash=self._DASH.get(linestyle, "solid")),
+            error_y=dict(type="data", array=err, thickness=elinewidth, width=0),
+        )
+
+    def plotly_data(self, label=None, scale=1, buf=False, linear_shift=0,
+                    path=None, unit=None, every_n=1, fig=None, row=None,
+                    col=None, color=None, marker=None, linestyle=None,
+                    elinewidth=1.0):
+        import plotly.graph_objects as go
+        unit = unit or self.angular_unit
+        df = self._plotly_frame(buf, path, unit).iloc[::every_n]
+        fig = go.Figure() if fig is None else fig
+        fig.add_trace(self._plotly_trace(
+            df.q, (df.I + linear_shift) * scale, df.err_I * abs(scale),
+            label, color, marker, linestyle, elinewidth), row=row, col=col)
+        fig.update_xaxes(title_text=f"q [{self._UNIT[unit]}]", type="log",
+                         exponentformat="power", row=row, col=col)
+        fig.update_yaxes(title_text="Intensity [cm⁻¹]", type="log",
+                         exponentformat="power", row=row, col=col)
+        return fig
+
+    def plotly_kratky(self, label=None, scale=1, buf=False, path=None,
+                      unit=None, fig=None, row=None, col=None, color=None,
+                      marker=None, linestyle="", elinewidth=1.0):
+        import plotly.graph_objects as go
+        unit = unit or self.angular_unit
+        df = self._plotly_frame(buf, path, unit)
+        fac = df.q**2 * scale
+        fig = go.Figure() if fig is None else fig
+        fig.add_trace(self._plotly_trace(
+            df.q, df.I * fac, df.err_I * abs(fac),
+            label, color, marker, linestyle, elinewidth), row=row, col=col)
+        fig.update_xaxes(title_text=f"q [{self._UNIT[unit]}]", row=row, col=col)
+        fig.update_yaxes(title_text="I · q² [a.u.]", row=row, col=col)
+        return fig
+
+    def plotly_guinier(self, result=None, df=None, fig=None, **rg_kwargs):
+        """ln(I) vs q² with the fit from get_rg, in native q units."""
+        import plotly.graph_objects as go
+        df = self.get_data() if df is None else df
+        if result is None:
+            result = self.get_rg(df=df, **rg_kwargs)
+        d = df[(df.I > 0) & (df.err_I > 0)].sort_values("q")
+        ok = np.isfinite(result["Rg"])
+        if ok:   # show the fit region plus some context
+            d = d[d.q <= 2 * result["qmax_fit"]]
+        fig = go.Figure() if fig is None else fig
+        fig.add_trace(self._plotly_trace(
+            d.q**2, np.log(d.I), d.err_I / d.I,
+            None, None, None, "", 1.0))
+        if ok:
+            q = np.linspace(result["qmin_fit"], result["qmax_fit"], 100)
+            fig.add_trace(go.Scatter(
+                x=q**2,
+                y=np.log(result["I0"]) - (result["Rg"] * q)**2 / 3,
+                mode="lines", line=dict(color="black"),
+                name=f"Rg = {result['Rg']:.3g} ± {result['err_Rg']:.2g}"))
+        fig.update_xaxes(title_text=f"q² [({self._UNIT[self.angular_unit]})²]")
+        fig.update_yaxes(title_text="ln I")
+        return fig
 
