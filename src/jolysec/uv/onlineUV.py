@@ -8,14 +8,11 @@ import matplotlib
 from datetime import datetime, timedelta
 from dateutil import parser as dateutil_parser
 
-from ..Measurement import Measurement
+from jolysec.Measurement import Measurement
 from jolysec import os_utility as osu
-from ..samples.bioMOLECULE import bioMOLECULE, load_ac6
-
-# import jolysec.uv.spc as spc
+from jolysec.samples.bioMOLECULE import bioMOLECULE, load_ac6
 
 ac6 = load_ac6()
-
 
 @dataclass
 class onlineUV(Measurement):
@@ -35,12 +32,12 @@ class onlineUV(Measurement):
     outwl: float=280
     alignment_time: float=280
     ellution_path: str="ellution"
+    sample: bioMOLECULE = field(default_factory=lambda: ac6)
 
-    def __post_init__(self, sample:bioMOLECULE=ac6):
+    def __post_init__(self):
         # Example: "20221117_AC6_0_1_34ul_c01_000001.spc"
         self.name = self.spec_filename.split(".spc")[0]
         self.filename = f"{self.name}_onlineUV.dat"
-        self.sample = sample
         osu.create_path(self.ellution_path)
 
     def get_log_filepath(self, spec_filename=None):
@@ -162,214 +159,63 @@ class onlineUV(Measurement):
         )
         return df
 
-    def get_Abs_wl(self, wl):
+    def _table(self):
         """
-        Return absorbance vs time for the wavelength(s) closest to the
-        requested wavelength(s).
-        Parameters
-        ----------
-        wl : int, float, or list[int/float]
-            Requested wavelength or wavelengths in nm.
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame containing:
-                time
-                datetime
-                Abs{wl}
-            where {wl} is the actual measured wavelength closest to the
-            requested wavelength.
-        Examples
-        --------
-        get_Abs_wl(280)
-        get_Abs_wl([260, 280, 295])
+        Read log and spectra once. Returns time,
+        datetime, wavelengths, matrix[wl, t].
         """
-        if not isinstance(wl, (list, tuple, np.ndarray)):
-            wl = [wl]
-        df = self.load_data().T
-        uv_channels = {}
-        for i in range(20, df.shape[1]):
-            measured_wl = int(df.iat[0, i])
-            Abs = df.iloc[1:, i].astype(float).values
-            ddf = pd.DataFrame({
-                "time": self.get_time(),
-                "datetime": self.get_datetime(),
-                "Abs": Abs,
-            })
-            ddf = ddf[
-                (ddf.time < self.maxtime) &
-                (ddf.time > self.mintime)
-            ].reset_index(drop=True)
-            uv_channels[measured_wl] = ddf
-        available_wl = np.array(sorted(uv_channels.keys()))
-        result = pd.DataFrame({
-            "time": next(iter(uv_channels.values())).time,
-            "datetime": next(iter(uv_channels.values())).datetime,
-        })
-        for requested_wl in wl:
-            closest_wl = available_wl[
-                np.argmin(np.abs(available_wl - requested_wl))
-            ]
-            result[f"Abs{closest_wl}"] = uv_channels[closest_wl]["Abs"].values
-        return result
+        if not self.get_filename().exists():
+            self.get_data()                      # convert .spc on first use
+        df = self.load_data()
+        log, _ = self.load_log()
+        wl = df.wl.to_numpy(float)
+        matrix = df.drop(columns="wl").to_numpy(float)
+        if matrix.shape[1] != len(log):
+            raise ValueError(f"{matrix.shape[1]} spectra but {len(log)} log times")
+        keep = ((log.time > self.mintime) & (log.time < self.maxtime)).to_numpy()
+        return log.time.to_numpy()[keep], log.datetime.to_numpy()[keep], wl, matrix[:, keep]
 
-    def get_scaled_Abs(
-        self,
-        refwl=None,
-        outwl=None,
-        alignment_time=None,
-        show=False,
-        show_wl=None,
-    ):
-        """
-        Return scaled absorbance vs time for one or multiple wavelengths.
-        Parameters
-        ----------
-        refwl : int, optional
-            Reference wavelength. If unavailable, the closest measured wavelength
-            is used.
-        outwl : int or list[int], optional
-            Wavelength(s) to scale to the reference wavelength.
-        alignment_time : float, optional
-            Time point used for scaling.
-        show : bool
-            Plot reference and scaled absorbance.
-        show_wl : list[int], optional
-            Additional wavelengths to plot.
-        Returns
-        -------
-        pd.DataFrame
-            Scaled absorbance:
-                time, Abs, err_Abs
-        Notes
-        -----
-        Scaling assumes:
-            Abs_out_scaled = Abs_out * Abs_ref(t_align) / Abs_out(t_align)
-        """
-        if refwl is None:
-            refwl = self.refwl
-        if outwl is None:
-            outwl = self.outwl
-        if alignment_time is None:
-            alignment_time = self.alignment_time
-        if show_wl is None:
-            show_wl = []
-        if not isinstance(outwl, (list, tuple, np.ndarray)):
-            outwl = [outwl]
-        df = self.load_data().T
-        uv_channels = {}
-        for i in range(20, df.shape[1]):
-            wl = int(df.iat[0, i])
-            Abs = df.iloc[1:, i].astype(float).values
-            time = self.get_time()
-            datetime = self.get_datetime()
-            ddf = pd.DataFrame({
-                "time": time,
-                "datetime": datetime,
-                "Abs": Abs,
-            })
-            ddf = ddf[
-                (ddf.time < self.maxtime) &
-                (ddf.time > self.mintime)
-            ].reset_index(drop=True)
-            uv_channels[wl] = ddf
-        available_wl = np.array(sorted(uv_channels.keys()))
-        refwl_used = available_wl[
-            np.argmin(np.abs(available_wl - refwl))
-        ]
-        ref = uv_channels[refwl_used]
-        scaled_channels = []
-        scale_factors = []
-        for wl in outwl:
-            if wl not in uv_channels:
-                raise ValueError(
-                    f"Wavelength {wl} nm not available. "
-                    f"Available range: {available_wl.min()}-{available_wl.max()} nm"
-                )
-            channel = uv_channels[wl].copy()
-            ref_abs = np.interp(
-                alignment_time,
-                ref.time,
-                ref.Abs
-            )
-            out_abs = np.interp(
-                alignment_time,
-                channel.time,
-                channel.Abs
-            )
-            if np.isclose(out_abs, 0):
-                raise ValueError(
-                    f"Cannot scale {wl} nm: absorbance is zero "
-                    f"at alignment time {alignment_time}"
-                )
-            factor = ref_abs / out_abs
-            channel["Abs"] *= factor
-            scaled_channels.append(channel)
-            scale_factors.append(factor)
-        Abs_stack = np.vstack([
-            x.Abs.values for x in scaled_channels
-        ])
-        scaled_out = pd.DataFrame({
-            "time": scaled_channels[0].time.values,
-            "datetime": scaled_channels[0].datetime.values,
-            "Abs": Abs_stack.mean(axis=0),
-            "err_Abs": Abs_stack.std(axis=0),
-        })
-        scaled_out.attrs.update({
-            "refwl_requested": refwl,
-            "refwl_used": refwl_used,
-            "outwl": outwl,
-            "scale_factors": scale_factors,
-            "mean_scale_factor": float(np.mean(scale_factors)),
-            "alignment_time": alignment_time,
-        })
-        if show:
-            self.plot_scaled_Abs(scaled_out, ref)
-        return scaled_out
+    def get_Abs_wl(self, wl, first_index=20):
+        time, datetime, wls, matrix = self._table()
+        wls, matrix = wls[first_index:], matrix[first_index:]
+        out = pd.DataFrame({"time": time, "datetime": datetime})
+        for w in np.atleast_1d(wl):
+            i = np.argmin(np.abs(wls - w))
+            out[f"Abs{round(wls[i])}"] = matrix[i]
+        return out
 
-    def get_scaled_Abs(self, refwl=None, outwl=None, alignment_time=None, show=False, show_wl=None):
+    def get_scaled_Abs(self, refwl=None, outwl=None, alignment_time=None):
         refwl = self.refwl if refwl is None else refwl
-        outwl = self.outwl if outwl is None else outwl
-        alignment_time = self.alignment_time if alignment_time is None else alignment_time
-        if not isinstance(outwl, (list, tuple, np.ndarray)):
-            outwl = [outwl]
-        df = self.load_data().T
-        col = {int(w): i for i, w in zip(range(20, df.shape[1]), df.iloc[0, 20:])}
-        available_wl = np.array(sorted(col))
-        refwl_used = int(available_wl[np.argmin(np.abs(available_wl - refwl))])
-        time = np.asarray(self.get_time())
-        datetime = np.asarray(self.get_datetime())
-        keep = (time < self.maxtime) & (time > self.mintime)
-        time, datetime = time[keep], datetime[keep]
-        vals = lambda w: df.iloc[1:, col[w]].astype(float).values[keep]
-        ref = vals(refwl_used)
-        ref_abs = np.interp(alignment_time, time, ref)
+        outwl = np.atleast_1d(self.outwl if outwl is None else outwl)
+        t_al = self.alignment_time if alignment_time is None else alignment_time
+        ref_df = self.get_Abs_wl(refwl)
+        time, ref = ref_df.time.to_numpy(), ref_df.iloc[:, 2].to_numpy()
+        if not time.min() <= t_al <= time.max():
+            raise ValueError(f"alignment_time {t_al} s is outside the data range")
         scaled, factors = [], []
-        for wl in outwl:
-            if wl not in col:
-                raise ValueError(f"Wavelength {wl} nm not available. Available range: {available_wl.min()}-{available_wl.max()} nm")
-            y = vals(wl)
-            out_abs = np.interp(alignment_time, time, y)
-            if np.isclose(out_abs, 0):
-                raise ValueError(f"Cannot scale {wl} nm: absorbance is zero at alignment time {alignment_time}")
-            factors.append(ref_abs / out_abs)
+        for w in outwl:
+            y = self.get_Abs_wl(w).iloc[:, 2].to_numpy()
+            at_t = np.interp(t_al, time, y)
+            if np.isclose(at_t, 0):
+                raise ValueError(f"Cannot scale {w} nm: zero absorbance at {t_al} s")
+            factors.append(np.interp(t_al, time, ref) / at_t)
             scaled.append(y * factors[-1])
         stack = np.vstack(scaled)
-        scaled_out = pd.DataFrame({"time": time, "datetime": datetime, "Abs": stack.mean(axis=0), "err_Abs": stack.std(axis=0)})
-        scaled_out.attrs.update({"refwl_requested": refwl, "refwl_used": refwl_used, "outwl": outwl, "scale_factors": factors,
-                                 "mean_scale_factor": float(np.mean(factors)), "alignment_time": alignment_time})
-        # if show:
-        #     self.plot_scaled_Abs(scaled_out, pd.DataFrame({"time": time, "datetime": datetime, "Abs": ref}))
-        return scaled_out
+        # one wavelength gives no spread: NaN, not 0 (0 breaks weighted fits)
+        err = stack.std(axis=0, ddof=1) if len(stack) > 1 else np.full(len(time), np.nan)
+        out = pd.DataFrame({"time": time, "datetime": ref_df.datetime,
+                            "Abs": stack.mean(axis=0), "err_Abs": err})
+        out.attrs.update(refwl_requested=refwl, refwl_used=int(ref_df.columns[2][3:]),
+                         outwl=outwl.tolist(), scale_factors=factors,
+                         mean_scale_factor=float(np.mean(factors)), alignment_time=t_al)
+        return out
 
     def get_wavelength_map(self, wl_min=210, wl_max=900):
-        df = self.load_data().T
-        time = self.get_time()
+        time, _, wls, m = self._table()
         data = {"time": time}
-        for i in range(1, df.shape[1]):
-            wl = float(df.iat[0, i])
-            if wl_min <= wl <= wl_max:
-                data[f"A{wl:.0f}"] = df.iloc[1:, i].astype(float).values
+        for w, row in zip(wls[1:], m[1:]):       # skips row 0, as your version did
+            if wl_min <= w <= wl_max:
+                data[f"A{w:.0f}"] = row
         return pd.DataFrame(data)
 
     def plot_spectral_ratio(self, time_min=None, time_max=None, ax=None,
@@ -495,22 +341,20 @@ class onlineUV(Measurement):
             "abs_matrix": scaled_matrix
         }
 
-    def to_concentration(self, biomolecule, wl, pathlength_cm=1.0):
-        """
-        Returns dataframe with:
-          time [s]
-          c_g_per_L
-          c_mol_per_L
-          I0_per_cm
-        """
-        Abs = df.Abs.values
-        eps = biomolecule.get_epsilon(wl)   # L / (mol·cm)
-        Mw  = biomolecule.get_Mw()           # g / mol
-        df['cmol'] = Abs / (eps * pathlength_cm)
-        df['c']   = c_mol_L * Mw
+    def to_concentration(self, biomolecule=None, wl=280, pathlength_cm=1.0):
+        """Unscaled A(wl) -> mol/L (cmol) and g/L (c)."""
+        if biomolecule is None:
+            biomolecule = self.sample
+        df = self.get_Abs_wl(wl)
+        used = int(df.columns[2][3:])
+        df = df.rename(columns={df.columns[2]: "Abs"})
+        df["cmol"] = df.Abs / (biomolecule.get_epsilon(used) * pathlength_cm)
+        df["c"] = df.cmol * biomolecule.get_Mw()
         return df
 
-    def to_I0(self, biomolecule, wl, pathlength_cm=1.0):
-        df = self.to_concentration(self, biomolecule, wl, pathlength_cm=pathlength_cm)
-        df['pseudoI0'] = df.c / biomolecule.get_I0_prefactor()
+    def to_I0(self, biomolecule=None, wl=280, pathlength_cm=1.0):
+        if biomolecule is None:
+            biomolecule = self.sample
+        df = self.to_concentration(biomolecule, wl, pathlength_cm)
+        df["pseudoI0"] = df.c / biomolecule.get_I0_prefactor()   # check: / or * ?
         return df
