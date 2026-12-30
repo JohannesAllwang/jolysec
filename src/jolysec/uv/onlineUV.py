@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -358,3 +358,100 @@ class onlineUV(Measurement):
         df = self.to_concentration(biomolecule, wl, pathlength_cm)
         df["pseudoI0"] = df.c / biomolecule.get_I0_prefactor()   # check: / or * ?
         return df
+
+    def _uv_map(self, wl_min, wl_max, time_min=None, time_max=None):
+        """time, wavelengths (sorted), matrix[wavelength, time]."""
+        df = self.get_wavelength_map(wl_min, wl_max)
+        lo = self.mintime if time_min is None else time_min
+        hi = self.maxtime if time_max is None else time_max
+        df = df[(df.time >= lo) & (df.time <= hi)]
+        cols = sorted((c for c in df.columns if c != "time"),
+                      key=lambda c: float(c[1:]))
+        if df.empty or not cols:
+            raise ValueError("No data in the requested time/wavelength range.")
+        wl = np.array([float(c[1:]) for c in cols])
+        return df.time.to_numpy(), wl, df[cols].to_numpy().T
+
+    @staticmethod
+    def _add_lines(fig, x, ys, values, cmap, bar_title, row, col):
+        """Lines colored by `values`, plus a matching colorbar."""
+        import plotly.graph_objects as go
+        from plotly.colors import sample_colorscale
+        vmin, vmax = float(np.min(values)), float(np.max(values))
+        pos = (np.asarray(values) - vmin) / ((vmax - vmin) or 1)
+        for y, v, color in zip(ys, values, sample_colorscale(cmap, list(pos))):
+            fig.add_trace(go.Scatter(
+                x=x, y=y, mode="lines", line=dict(color=color, width=1),
+                showlegend=False,
+                hovertemplate=f"{bar_title}: {v:.0f}<br>%{{x}}, %{{y:.3g}}<extra></extra>"),
+                row=row, col=col)
+        # invisible trace that only carries the colorbar
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", showlegend=False,
+            hoverinfo="skip",
+            marker=dict(colorscale=cmap, cmin=vmin, cmax=vmax, color=[vmin],
+                        showscale=True, colorbar=dict(title=bar_title))),
+            row=row, col=col)
+
+    def plotly_Abs(self, wl=280, fig=None, row=None, col=None):
+        """Chromatogram(s) at one or several wavelengths."""
+        import plotly.graph_objects as go
+        df = self.get_Abs_wl(wl)
+        fig = go.Figure() if fig is None else fig
+        for c in df.columns.drop(["time", "datetime"]):
+            fig.add_trace(go.Scatter(x=df.time, y=df[c], mode="lines",
+                                     name=f"{c[3:]} nm"), row=row, col=col)
+        fig.update_xaxes(title_text="Time [s]", row=row, col=col)
+        fig.update_yaxes(title_text="Abs [a.u.]", row=row, col=col)
+        return fig
+
+    def plotly_scaled_Abs(self, fig=None, row=None, col=None, **kwargs):
+        import plotly.graph_objects as go
+        df = self.get_scaled_Abs(**kwargs)
+        fig = go.Figure() if fig is None else fig
+        fig.add_trace(go.Scatter(
+            x=df.time, y=df.Abs, mode="lines", name=self.short_name,
+            line=dict(color=None),
+            error_y=dict(type="data", array=df.err_Abs, width=0, thickness=0.5)),
+            row=row, col=col)
+        fig.add_vline(x=df.attrs["alignment_time"], line_dash="dot",
+                      row=row, col=col)
+        fig.update_xaxes(title_text="Time [s]", row=row, col=col)
+        fig.update_yaxes(title_text=f"Abs scaled to {df.attrs['refwl_used']} nm",
+                         row=row, col=col)
+        return fig
+
+    def plotly_spectral_ratio(self, time_min=None, time_max=None, refwl=None,
+                              wl_min=210, wl_max=900, cmap="Viridis",
+                              max_traces=150, fig=None, row=None, col=None):
+        import plotly.graph_objects as go
+        refwl = self.refwl if refwl is None else refwl
+        time, wl, m = self._uv_map(wl_min, wl_max, time_min, time_max)
+        i = np.argmin(np.abs(wl - refwl))
+        step = max(1, int(np.ceil(len(time) / max_traces)))
+        m, time = m[:, ::step], time[::step]
+        ref = np.where(np.isclose(m[i], 0), np.nan, m[i])
+        fig = go.Figure() if fig is None else fig
+        self._add_lines(fig, wl, (m / ref).T, time, cmap, "Time [s]", row, col)
+        fig.update_xaxes(title_text="Wavelength [nm]", row=row, col=col)
+        fig.update_yaxes(title_text=f"A(λ) / A{wl[i]:.0f}", row=row, col=col)
+        return fig
+
+    def plotly_full_wavelength_map(self, wl_min=210, wl_max=900, refwl=None,
+                                   alignment_time=None, cmap="Plasma",
+                                   max_traces=150, fig=None, row=None, col=None):
+        import plotly.graph_objects as go
+        refwl = self.refwl if refwl is None else refwl
+        t_al = self.alignment_time if alignment_time is None else alignment_time
+        time, wl, m = self._uv_map(wl_min, wl_max)
+        i = np.argmin(np.abs(wl - refwl))
+        k = np.argmin(np.abs(time - t_al))
+        at_t = np.where(np.isclose(m[:, k], 0), np.nan, m[:, k])
+        scaled = m * (m[i, k] / at_t)[:, None]
+        step = max(1, int(np.ceil(len(wl) / max_traces)))
+        fig = go.Figure() if fig is None else fig
+        self._add_lines(fig, time, scaled[::step], wl[::step], cmap,
+                        "Wavelength [nm]", row, col)
+        fig.update_xaxes(title_text="Time [s]", row=row, col=col)
+        fig.update_yaxes(title_text="Abs [a.u.]", row=row, col=col)
+        return fig
