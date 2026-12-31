@@ -795,8 +795,7 @@ class CoupledMeasurement:
                 best = (cost, sh)
         return best[1]
 
-    @staticmethod
-    def _block_report(b, G, A, n, baseline):
+    def _block_report(self, b, G, A, n, baseline):
         cols = [f"peak_{k}" for k in range(n)]
         base = A[n] - A[n + 1] if baseline else np.zeros(A.shape[1])
         valid = np.isfinite(b["Y"])
@@ -888,7 +887,6 @@ class CoupledMeasurement:
                     centers_saxs=scale * c + shift, sigmas_saxs=scale * s,
                     taus_saxs=None if taus is None else scale * taus,
                     saxs=saxs, uv=uv)
-
 
     def component_guinier(self, results, ref=0, **kw):
         m = self.saxs_list[ref]
@@ -1616,8 +1614,7 @@ class CoupledMeasurement:
         one = np.ones(len(t))
         return np.column_stack([G, one, -one])
 
-    @staticmethod
-    def _solve_amplitudes(G, Y, W=None, baseline=False):
+    def _solve_amplitudes(self, G, Y, W=None, baseline=False):
         """
         Non-negative weighted least squares, amplitudes (ncol, nchannel).
         All channels are solved in one batched call; only channels with a negative
