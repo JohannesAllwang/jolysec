@@ -1726,7 +1726,7 @@ class CoupledMeasurement:
             namesX = [f"I_q{qq:.4f}" for qq in dfX.attrs["q"]]
         else:
             raise ValueError("q must be None, a scalar, or (qmin, qmax)")
-                wl_req = list(wl) if isinstance(wl, range) else wl
+        wl_req = list(wl) if isinstance(wl, range) else wl
         dfUV = self.uv.get_Abs_wl(wl_req)
         dfUV = dfUV.loc[:, ~dfUV.columns.duplicated()]
         cols = [c for c in dfUV.columns if c.startswith("Abs")]
