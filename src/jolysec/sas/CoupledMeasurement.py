@@ -1649,8 +1649,7 @@ class CoupledMeasurement:
                 A[:, j] = nnls(R[i], z[i])[0] / db[i]
         return A
 
-    @staticmethod
-    def _amplitude_errors(G, W, n, baseline):
+    def _amplitude_errors(self, G, W, n, baseline):
         """
         1-sigma amplitude errors for FIXED peak shapes (no center/width/alignment
         uncertainty, positivity ignored). Returns (n, nchannel).
