@@ -159,7 +159,7 @@ class onlineUV(Measurement):
         )
         return df
 
-    def _table(self):
+    def _table(self, mintime=None, maxtime=None):
         """
         Read log and spectra once. Returns time,
         datetime, wavelengths, matrix[wl, t].
@@ -172,7 +172,9 @@ class onlineUV(Measurement):
         matrix = df.drop(columns="wl").to_numpy(float)
         if matrix.shape[1] != len(log):
             raise ValueError(f"{matrix.shape[1]} spectra but {len(log)} log times")
-        keep = ((log.time > self.mintime) & (log.time < self.maxtime)).to_numpy()
+        mintime = self.mintime if mintime is None else mintime
+        maxtime = self.maxtime if maxtime is None else maxtime
+        keep = ((log.time > mintime) & (log.time < maxtime)).to_numpy()
         return log.time.to_numpy()[keep], log.datetime.to_numpy()[keep], wl, matrix[:, keep]
 
     def get_Abs_wl(self, wl, first_index=20):
@@ -209,6 +211,57 @@ class onlineUV(Measurement):
                          outwl=outwl.tolist(), scale_factors=factors,
                          mean_scale_factor=float(np.mean(factors)), alignment_time=t_al)
         return out
+
+    def get_sigma(self, wl, mintime=0, maxtime=100, first_index=20,
+                  detrend=True):
+        """
+        Estimate wavelength-dependent UV noise from a baseline time window.
+        Parameters
+        ----------
+        wl : scalar or array-like
+            Requested wavelengths [nm]. Each is matched to the nearest
+            available wavelength, just as in get_Abs_wl().
+        mintime, maxtime : float
+            Time interval [s] used for estimating the noise.
+        first_index : int
+            Skip the first wavelength rows, consistent with get_Abs_wl().
+        detrend : bool
+            Remove a linear time trend before estimating the noise.
+        Returns
+        -------
+        pd.Series
+            Robust standard-deviation estimate for each wavelength,
+            indexed by column names such as 'Abs280'.
+        """
+        time, _, wls, matrix = self._table(
+            mintime=mintime, maxtime=maxtime
+        )
+        wls = wls[first_index:]
+        matrix = matrix[first_index:, :]
+        if len(time) < 3:
+            raise ValueError(
+                f"Only {len(time)} UV spectra between {mintime} and "
+                f"{maxtime} s; need at least 3."
+            )
+        sigmas = {}
+        for requested_wl in np.atleast_1d(wl):
+            i = np.argmin(np.abs(wls - requested_wl))
+            y = matrix[i].astype(float)
+            valid = np.isfinite(time) & np.isfinite(y)
+            t, y = time[valid], y[valid]
+            if len(y) < 3:
+                sigma = np.nan
+            else:
+                if detrend:
+                    # Remove slow linear drift without removing fluctuations.
+                    tc = t - np.mean(t)
+                    slope, intercept = np.polyfit(tc, y, 1)
+                    y = y - (slope * tc + intercept)
+                residual = y - np.median(y)
+                mad = np.median(np.abs(residual))
+                sigma = 1.4826 * mad
+            sigmas[f"Abs{round(wls[i])}"] = sigma
+        return pd.Series(sigmas, dtype=float, name="sigma")
 
     def get_wavelength_map(self, wl_min=210, wl_max=900):
         time, _, wls, m = self._table()

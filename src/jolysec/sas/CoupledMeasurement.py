@@ -799,36 +799,54 @@ class CoupledMeasurement:
     def _block_report(b, G, A, n, baseline):
         cols = [f"peak_{k}" for k in range(n)]
         base = A[n] - A[n + 1] if baseline else np.zeros(A.shape[1])
+        valid = np.isfinite(b["Y"])
+        W = np.where(valid, 1.0 / b["sigma"], 0.0)
+        model = G @ A
+        pull = np.where(valid, b["Y"] - model, 0.0) * W
+        dof = np.maximum(valid.sum(axis=0) - n - int(baseline), 1)
+        err = GaussWeighting._amplitude_errors(G, W, n, baseline)
+        frame = lambda v: pd.DataFrame(v, index=b["t"], columns=b["names"])
         return dict(
             time=b["t"],
-            data=pd.DataFrame(b["Y"], index=b["t"], columns=b["names"]),
-            fit=pd.DataFrame(G @ A, index=b["t"], columns=b["names"]),
+            data=frame(b["Y"]),
+            errors=frame(b["sigma"]),
+            fit=frame(model),
+            pulls=frame(pull),
+            chi2=pd.Series((pull**2).sum(axis=0) / dof, index=b["names"]),
             amplitudes=pd.DataFrame(A[:n].T, index=b["names"], columns=cols),
+            amplitude_errors=pd.DataFrame(err.T, index=b["names"], columns=cols),
             baselines=pd.Series(base, index=b["names"]),
             peaks={nm: {cols[k]: G[:, k] * A[k, j] for k in range(n)} for j, nm in enumerate(b["names"])})
 
-    def fit_gauss_peaks(self, n_peaks, wl=280, p0=None, baseline=False, fit_alignment=True,
-                        fit_scale=False, shift_window=100.0, scale_tol=0.05, uv_weight=1.0,
-                        scan_points=401, apply=False, sigma_bounds=None, with_tau=False,
-                        oversample=1.0,
-                        average=False,
-                        q=None, dmax='auto',
+    def fit_gauss_peaks(self, n_peaks, wl=280, p0=None,
+                        baseline=False, fit_alignment=True,
+                        fit_scale=False, shift_window=100.0,
+                        scale_tol=0.05, uv_weight=1.0,
+                        scan_points=401, apply=False,
+                        sigma_bounds=None, with_tau=False,
+                        oversample=1.0, average=False, q=None, dmax='auto',
+                        weighting="point", uv_err=None, uv_noise_window=(0, 100),
+                        saxs_rel_err=0.0, uv_rel_err=0.0, err_floor_frac=0.1,
                         **ls_kwargs):
         """
-        Joint fit of SAXS I0 and UV absorbance (one or many wavelengths) as a sum of
-        peaks on their native time grids, no interpolation. UV centers/sigmas(/taus) are
-        shared; the SAXS block sees them as c' = scale*c + shift, s' = scale*s, tau' = scale*tau.
-        with_tau=False: Gaussians. with_tau=True: exponentially modified Gaussians
-        (one tau per peak; tau -> 0 is the Gaussian). p0 may carry "taus".
-        shift/scale bounds are relative to the current self._alignment.
-        apply=True stores the fitted (scale, shift) in self._alignment; call
-        reload_saxs() afterwards to move SAXS onto the UV time axis.
+        Joint fit of SAXS and UV as a sum of peaks on their native time grids.
+        UV centers/sigmas(/taus) are shared; the SAXS block sees them as
+        c' = scale*c + shift, s' = scale*s, tau' = scale*tau.
+        Errors: see _build_blocks. uv_err overrides uv.get_sigma (scalar, array or
+        Series indexed 'Abs280'); uv_noise_window must be a peak-free interval.
+        The result blocks contain errors, pulls, reduced chi2 per channel and
+        amplitude_errors (conditional on the fitted peak shapes).
         """
         from scipy.optimize import least_squares
         n = n_peaks
         a = self._alignment
         scale0, shift0 = a.get("scale", 1.0), a.get("shift", 0.0)
-        blocks = self._build_blocks(q=q, wl=wl, uv_weight=uv_weight, dmax=dmax, oversample=oversample, average=average)
+        blocks = self._build_blocks(q=q, wl=wl, uv_weight=uv_weight, dmax=dmax,
+                                    oversample=oversample, average=average,
+                                    weighting=weighting, uv_err=uv_err,
+                                    uv_noise_window=uv_noise_window,
+                                    saxs_rel_err=saxs_rel_err, uv_rel_err=uv_rel_err,
+                                    err_floor_frac=err_floor_frac)
         theta0, (lo, hi) = self._theta_start_bounds(
             blocks, n, True, (scale0 * (1 - scale_tol), scale0 * (1 + scale_tol)),
             (shift0 - shift_window, shift0 + shift_window), sigma_bounds, with_tau)
@@ -855,12 +873,14 @@ class CoupledMeasurement:
         order = np.argsort(-theta[:n])
         theta[:n] = theta[:n][order]
         theta[n:2 * n] = theta[n:2 * n][order]
-        theta[2 * n + 2:] = theta[2 * n + 2:][order]
+        if with_tau:
+            theta[2 * n + 2:] = theta[2 * n + 2:][order]
         c, s, scale, shift, taus = self._unpack_theta(theta, n, True)
         ev = self._eval_blocks(theta, n, blocks, True, baseline)
         saxs, uv = (self._block_report(b, G, A, n, baseline) for b, (G, A, _) in zip(blocks, ev))
         wl_arr = np.atleast_1d(np.asarray(list(wl) if isinstance(wl, range) else wl, float))
-        uv["wl"] = wl_arr if len(wl_arr) == len(uv["data"].columns) else np.arange(len(uv["data"].columns))
+        uv["wl"] = (wl_arr if len(wl_arr) == len(uv["data"].columns)
+                    else np.array([float(c_[3:]) for c_ in uv["data"].columns]))
         if apply and fit_alignment:
             self._store_alignment(scale, shift, 2 * res.cost, res.success)
         return dict(result=res, cost=float(2 * res.cost), centers=c, sigmas=s, taus=taus,
@@ -868,6 +888,7 @@ class CoupledMeasurement:
                     centers_saxs=scale * c + shift, sigmas_saxs=scale * s,
                     taus_saxs=None if taus is None else scale * taus,
                     saxs=saxs, uv=uv)
+
 
     def component_guinier(self, results, ref=0, **kw):
         m = self.saxs_list[ref]
@@ -1517,6 +1538,47 @@ class CoupledMeasurement:
             "success": res.success,
         }
 
+    def _sanitize_sigma(self, Y, S, label, floor_frac=0.1, rel_err=0.0):
+        """
+        Y, S: (ntime, nchannel). Returns a finite, positive sigma of the same shape.
+        - missing/<=0 entries get the channel's median error
+        - a channel without any valid error gets the point-to-point noise estimate
+        - sigma is floored at floor_frac * channel median (no single runaway weight)
+        - rel_err * |Y| is added in quadrature (model mismatch on strong peaks)
+        """
+        S = np.array(S, float)                       # copy
+        S[~(np.isfinite(S) & (S > 0))] = np.nan
+        noise = self._noise(Y)
+        good = np.isfinite(noise) & (noise > 0)
+        fallback = np.median(noise[good]) if good.any() else 1.0
+        noise = np.where(good, noise, fallback)
+        missing = []
+        for j in range(S.shape[1]):
+            ok = np.isfinite(S[:, j])
+            if ok.any():
+                med = np.median(S[ok, j])
+            else:
+                med = noise[j]
+                missing.append(j)
+            S[~ok, j] = med
+            S[:, j] = np.maximum(S[:, j], floor_frac * med)
+        if missing:
+            warnings.warn(f"{label}: no usable errors in {len(missing)}/{S.shape[1]} "
+                          "channel(s); using a constant noise estimate there.")
+        return np.hypot(S, rel_err * np.abs(np.nan_to_num(Y)))
+
+    def _uv_sigma(self, wl, cols, uv_err, noise_window):
+        """One sigma per UV channel, ordered like cols."""
+        if uv_err is None:
+            sig = self.uv.get_sigma(wl,
+                                    mintime=noise_window[0],
+                                    maxtime=noise_window[1])
+        else:
+            sig = uv_err
+        if isinstance(sig, pd.Series):
+            sig = sig[~sig.index.duplicated()].reindex(cols)
+        return np.broadcast_to(np.asarray(sig, float), (len(cols),))
+
     def _gauss_peaks_cost_at_alignment(self, scale, shift, n_peaks, wl, p0, baseline, **kw):
         saved = (self._alignment["scale"], self._alignment["shift"])
         self._alignment["scale"], self._alignment["shift"] = scale, shift
@@ -1526,10 +1588,6 @@ class CoupledMeasurement:
         finally:
             self._alignment["scale"], self._alignment["shift"] = saved
         return float(np.sum(fit["result"].fun ** 2)), fit
-
-    def run_joint_dream(self, *args, **kwargs):
-        from jolysec.sas.joint_align_gauss_dream import run_joint_dream
-        return run_joint_dream(self, *args, **kwargs)
 
     @staticmethod
     def _gauss_design(t, centers, sigmas, taus=None):
@@ -1559,18 +1617,55 @@ class CoupledMeasurement:
         return np.column_stack([G, one, -one])
 
     @staticmethod
-    def _solve_amplitudes(G, Y):
+    def _solve_amplitudes(G, Y, W=None, baseline=False):
+        """
+        Non-negative weighted least squares, amplitudes (ncol, nchannel).
+        All channels are solved in one batched call; only channels with a negative
+        amplitude go through nnls, on the small (ncol x ncol) Cholesky system.
+        With baseline=True the last two columns of G are +1/-1.
+        """
         from scipy.optimize import nnls
-        if np.isfinite(Y).all():
-            A = np.linalg.lstsq(G, Y, rcond=None)[0]
-            bad = np.where((A < 0).any(axis=0))[0]
-        else:
-            A = np.zeros((G.shape[1], Y.shape[1]))
-            bad = range(Y.shape[1])
-        for j in bad:
-            m = np.isfinite(Y[:, j])
-            A[:, j] = nnls(G[m], Y[m, j])[0]
+        valid = np.isfinite(Y)
+        W = np.ones(Y.shape) if W is None else W
+        W = np.where(valid, W, 0.0)
+        Y = np.where(valid, Y, 0.0)
+        p = G.shape[1]
+        m = p - 1 if baseline else p           # drop the redundant -1 column
+        Hn, bn, d = GaussWeighting._weighted_gram(G[:, :m], Y, W)
+        x = np.linalg.solve(Hn, bn[..., None])[..., 0] / d
+        A = np.zeros((p, Y.shape[1]))
+        A[:m] = x.T
+        if baseline:
+            A[m] = np.maximum(x[:, -1], 0.0)
+            A[m - 1], A[m] = A[m], np.maximum(-x[:, -1], 0.0)
+        n_peaks = p - 2 if baseline else p
+        bad = np.flatnonzero((x[:, :n_peaks] < 0).any(axis=1))
+        if bad.size:
+            if baseline:
+                Hb, bb, db = GaussWeighting._weighted_gram(G, Y[:, bad], W[:, bad])
+            else:
+                Hb, bb, db = Hn[bad], bn[bad], d[bad]
+            L = np.linalg.cholesky(Hb)                          # batched
+            z = np.linalg.solve(L, bb[..., None])[..., 0]       # batched
+            R = L.transpose(0, 2, 1)
+            for i, j in enumerate(bad):
+                A[:, j] = nnls(R[i], z[i])[0] / db[i]
         return A
+
+    @staticmethod
+    def _amplitude_errors(G, W, n, baseline):
+        """
+        1-sigma amplitude errors for FIXED peak shapes (no center/width/alignment
+        uncertainty, positivity ignored). Returns (n, nchannel).
+        """
+        Gu = G[:, :-1] if baseline else G
+        Hn, _, d = GaussWeighting._weighted_gram(Gu, np.zeros(W.shape), W)
+        var = np.einsum("jkk->jk", np.linalg.inv(Hn)) / d**2
+        err = np.sqrt(var[:, :n])
+        support = (W.T**2 @ Gu[:, :n]**2) > 1e-12 * (W.T**2).sum(axis=1)[:, None]
+        return np.where(support, err, np.nan).T
+
+
 
     @staticmethod
     def _unpack_theta(theta, n, fit_scale):
@@ -1603,36 +1698,70 @@ class CoupledMeasurement:
         return 1.4826 * np.nanmedian(np.abs(d - med), axis=0) / np.sqrt(2)
 
     def _build_blocks(self, q=None, wl=280, uv_weight=1.0,
-                      oversample=1.0,
-                      average=False,
-                      saxs_weight=1.0, q_stride=1, dmax='auto'):
+                      oversample=1.0, average=False,
+                      saxs_weight=1.0, q_stride=1, dmax='auto',
+                      weighting="point", uv_err=None, uv_noise_window=(0, 100),
+                      saxs_rel_err=0.0, uv_rel_err=0.0, err_floor_frac=0.1):
+        """
+        weighting="point"  : SAXS errors per point, UV sigma per wavelength
+                             (plus uv_rel_err * |A|).
+        weighting="channel": one noise value per channel (previous behaviour).
+        Each block's residual is r / sigma / sqrt(N_valid), so the cost is
+        saxs_weight^2 * chi2red_SAXS + uv_weight^2 * chi2red_UV.
+        """
         a = self._alignment
         if q is None:
             dfX = self.get_saxs_scalar(a["saxs_kind"], qmin=a["qmin"], qmax=a["qmax"],
                                        qstar=a["qstar"], load=True)
-            yX, namesX = dfX["I0"].to_numpy(float)[:, None], ["I0"]
+            yX, eX, namesX = dfX[["I0"]].to_numpy(float), dfX[["errI0"]].to_numpy(float), ["I0"]
         elif np.ndim(q) == 0:
             dfX = self.get_saxs_scalar("Iq", qstar=float(q))
-            yX, namesX = dfX["I0"].to_numpy(float)[:, None], [f"I_q{q:g}"]
+            yX, eX, namesX = dfX[["I0"]].to_numpy(float), dfX[["errI0"]].to_numpy(float), [f"I_q{q:g}"]
         elif len(q) == 2:
             if dmax == "auto":
                 dmax = self.estimate_dmax()
             dfX = self.get_saxs_range(q[0], q[1], dmax=dmax, oversample=oversample, average=average)
             yX = np.vstack(dfX["I"].to_numpy())
+            eX = np.vstack(dfX["errI"].to_numpy())
             namesX = [f"I_q{qq:.4f}" for qq in dfX.attrs["q"]]
         else:
             raise ValueError("q must be None, a scalar, or (qmin, qmax)")
-        dfUV = self.uv.get_Abs_wl(list(wl) if isinstance(wl, range) else wl)
+                wl_req = list(wl) if isinstance(wl, range) else wl
+        dfUV = self.uv.get_Abs_wl(wl_req)
+        dfUV = dfUV.loc[:, ~dfUV.columns.duplicated()]
         cols = [c for c in dfUV.columns if c.startswith("Abs")]
         tX = dfX["time"].to_numpy(float)
         tU, YU = dfUV["time"].to_numpy(float), dfUV[cols].to_numpy(float)
-        nX, nU = self._noise(yX), self._noise(YU)
-        nX = np.where(np.isfinite(nX) & (nX > 0), nX, np.nanmax(nX))   # guard flat channels
-        nU = np.where(np.isfinite(nU) & (nU > 0), nU, np.nanmax(nU))
-        cwX = saxs_weight / (nX * np.sqrt(len(tX) * yX.shape[1]))
-        cwU = uv_weight / (nU * np.sqrt(len(tU) * len(cols)))
-        return [dict(t=tX, Y=yX, cw=cwX, affine=True, names=namesX),
-                dict(t=tU, Y=YU, cw=cwU, affine=False, names=cols)]
+        if weighting == "point":
+            sX = self._sanitize_sigma(yX, eX, "SAXS", err_floor_frac, saxs_rel_err)
+            eU = np.tile(self._uv_sigma(wl_req, cols, uv_err, uv_noise_window), (len(tU), 1))
+            sU = self._sanitize_sigma(YU, eU, "UV", err_floor_frac, uv_rel_err)
+        elif weighting == "channel":
+            nan = lambda Y: np.full(Y.shape, np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sX = self._sanitize_sigma(yX, nan(yX), "SAXS")
+                sU = self._sanitize_sigma(YU, nan(YU), "UV")
+        else:
+            raise ValueError("weighting must be 'point' or 'channel'")
+        def block(t, Y, S, weight, affine, names):
+            valid = np.isfinite(Y)
+            cw = np.where(valid, weight / (S * np.sqrt(max(valid.sum(), 1))), 0.0)
+            return dict(t=t, Y=Y, sigma=S, cw=cw, affine=affine, names=names)
+        return [block(tX, yX, sX, saxs_weight, True, namesX),
+                block(tU, YU, sU, uv_weight, False, cols)]
+
+    @staticmethod
+    def _weighted_gram(G, Y, W):
+        """Normal equations of every channel at once, column-scaled to unit diagonal."""
+        nt, p = G.shape
+        W2 = W**2
+        H = (W2.T @ (G[:, :, None] * G[:, None, :]).reshape(nt, p * p)).reshape(-1, p, p)
+        b = (W2 * Y).T @ G
+        d = np.sqrt(np.einsum("jkk->jk", H))
+        d = np.where(d > 0, d, 1.0)
+        Hn = H / (d[:, :, None] * d[:, None, :]) + 1e-10 * np.eye(p)
+        return Hn, b / d, d
 
     def _eval_blocks(self, theta, n, blocks, fit_scale=True, baseline=False):
         c, s, scale, shift, taus = self._unpack_theta(theta, n, fit_scale)
@@ -1644,7 +1773,7 @@ class CoupledMeasurement:
             else:
                 cc, ss, tt = c, s, taus
             G = self._with_baseline(self._gauss_design(b["t"], cc, ss, tt), b["t"], baseline)
-            A = self._solve_amplitudes(G, b["Y"])
+            A = self._solve_amplitudes(G, b["Y"], b["cw"], baseline)
             d = G @ A - b["Y"]
             out.append((G, A, np.where(np.isfinite(d), d, 0.0) * b["cw"]))
         return out
