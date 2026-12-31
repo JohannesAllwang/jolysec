@@ -804,7 +804,7 @@ class CoupledMeasurement:
         model = G @ A
         pull = np.where(valid, b["Y"] - model, 0.0) * W
         dof = np.maximum(valid.sum(axis=0) - n - int(baseline), 1)
-        err = GaussWeighting._amplitude_errors(G, W, n, baseline)
+        err = self._amplitude_errors(G, W, n, baseline)
         frame = lambda v: pd.DataFrame(v, index=b["t"], columns=b["names"])
         return dict(
             time=b["t"],
@@ -1631,7 +1631,7 @@ class CoupledMeasurement:
         Y = np.where(valid, Y, 0.0)
         p = G.shape[1]
         m = p - 1 if baseline else p           # drop the redundant -1 column
-        Hn, bn, d = GaussWeighting._weighted_gram(G[:, :m], Y, W)
+        Hn, bn, d = self._weighted_gram(G[:, :m], Y, W)
         x = np.linalg.solve(Hn, bn[..., None])[..., 0] / d
         A = np.zeros((p, Y.shape[1]))
         A[:m] = x.T
@@ -1642,7 +1642,7 @@ class CoupledMeasurement:
         bad = np.flatnonzero((x[:, :n_peaks] < 0).any(axis=1))
         if bad.size:
             if baseline:
-                Hb, bb, db = GaussWeighting._weighted_gram(G, Y[:, bad], W[:, bad])
+                Hb, bb, db = self._weighted_gram(G, Y[:, bad], W[:, bad])
             else:
                 Hb, bb, db = Hn[bad], bn[bad], d[bad]
             L = np.linalg.cholesky(Hb)                          # batched
@@ -1659,7 +1659,7 @@ class CoupledMeasurement:
         uncertainty, positivity ignored). Returns (n, nchannel).
         """
         Gu = G[:, :-1] if baseline else G
-        Hn, _, d = GaussWeighting._weighted_gram(Gu, np.zeros(W.shape), W)
+        Hn, _, d = self._weighted_gram(Gu, np.zeros(W.shape), W)
         var = np.einsum("jkk->jk", np.linalg.inv(Hn)) / d**2
         err = np.sqrt(var[:, :n])
         support = (W.T**2 @ Gu[:, :n]**2) > 1e-12 * (W.T**2).sum(axis=1)[:, None]

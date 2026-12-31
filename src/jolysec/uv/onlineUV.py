@@ -177,7 +177,7 @@ class onlineUV(Measurement):
         keep = ((log.time > mintime) & (log.time < maxtime)).to_numpy()
         return log.time.to_numpy()[keep], log.datetime.to_numpy()[keep], wl, matrix[:, keep]
 
-    def get_Abs_wl(self, wl, first_index=20):
+    def get_Abs_wl(self, wl=280, first_index=20):
         time, datetime, wls, matrix = self._table()
         wls, matrix = wls[first_index:], matrix[first_index:]
         out = pd.DataFrame({"time": time, "datetime": datetime})
@@ -212,7 +212,7 @@ class onlineUV(Measurement):
                          mean_scale_factor=float(np.mean(factors)), alignment_time=t_al)
         return out
 
-    def get_sigma(self, wl, mintime=0, maxtime=100, first_index=20,
+    def get_sigma(self, wl=280, mintime=0, maxtime=100, first_index=20,
                   detrend=True):
         """
         Estimate wavelength-dependent UV noise from a baseline time window.
